@@ -12,6 +12,8 @@ use std::collections::HashSet;
 #[cfg(debug_assertions)]
 use std::fmt;
 use std::os::unix::io::AsRawFd;
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, Ordering},
@@ -36,6 +38,11 @@ use crate::{
 use tracing::{debug, info, info_span, instrument, trace, warn};
 
 use super::{PlaneConfig, PlaneState, VrrSupport};
+
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+mod async_flip;
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+pub(in crate::backend::drm) use async_flip::AsyncRejection;
 
 #[derive(Debug, Clone)]
 pub struct State {
@@ -172,6 +179,8 @@ pub struct AtomicDrmSurface {
     prop_mapping: Arc<RwLock<PropMapping>>,
     state: RwLock<State>,
     pending: RwLock<State>,
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+    vrr_generation: AtomicUsize,
     pub(super) span: tracing::Span,
 }
 
@@ -219,6 +228,8 @@ impl AtomicDrmSurface {
             prop_mapping,
             state: RwLock::new(state),
             pending: RwLock::new(pending),
+            #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+            vrr_generation: AtomicUsize::new(0),
             span,
         };
 
@@ -619,6 +630,11 @@ impl AtomicDrmSurface {
         self.pending.read().unwrap().vrr
     }
 
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+    pub(in crate::backend::drm) fn vrr_generation(&self) -> usize {
+        self.vrr_generation.load(Ordering::Acquire)
+    }
+
     pub fn use_vrr(&self, value: bool) -> Result<(), Error> {
         let mut current = self.state.write().unwrap();
         let mut pending = self.pending.write().unwrap();
@@ -660,28 +676,24 @@ impl AtomicDrmSurface {
             [&plane_config],
         )?;
 
-        if *current == *pending {
-            // Try a non modesetting commit
-            if self
+        let needs_modeset = *current != *pending
+            || self
                 .fd
                 .atomic_commit(AtomicCommitFlags::TEST_ONLY, req.build()?)
-                .is_ok()
-            {
-                pending.vrr = value;
-                current.vrr = value;
-                return Ok(());
-            }
+                .is_err();
+        if needs_modeset {
+            self.fd
+                .atomic_commit(
+                    AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
+                    req.build()?,
+                )
+                .map_err(|_| Error::TestFailed(self.crtc))?;
+        } else {
+            current.vrr = value;
         }
-
-        // Try a modeset commit
-        self.fd
-            .atomic_commit(
-                AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
-                req.build()?,
-            )
-            .map_err(|_| Error::TestFailed(self.crtc))?;
-
         pending.vrr = value;
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+        self.vrr_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -870,6 +882,33 @@ impl AtomicDrmSurface {
         planes: impl IntoIterator<Item = PlaneState<'a>>,
         event: bool,
     ) -> Result<(), Error> {
+        self.page_flip_request(planes, event, |request, flags| {
+            self.submit_page_flip(flags, request)
+        })
+    }
+
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+    pub(in crate::backend::drm) fn page_flip_async<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+    ) -> (Option<AsyncRejection>, Result<(), Error>) {
+        let mut rejection = None;
+        let result = self.page_flip_request(planes, true, |request, flags| {
+            let (stage, result) = async_flip::submit_with_fallback(flags, |flags| {
+                self.submit_page_flip(flags, request.clone())
+            });
+            rejection = stage;
+            result
+        });
+        (rejection, result)
+    }
+
+    fn page_flip_request<'a>(
+        &self,
+        planes: impl IntoIterator<Item = PlaneState<'a>>,
+        event: bool,
+        submit: impl FnOnce(AtomicModeReq, AtomicCommitFlags) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if !self.active.load(Ordering::SeqCst) {
             return Err(Error::DeviceInactive);
         }
@@ -893,23 +932,12 @@ impl AtomicDrmSurface {
         // If we would set anything here, that would require a modeset, this would fail,
         // indicating a problem in our assumptions.
         trace!(?planes, "Queueing page flip: {:?}", req);
-        let res = self
-            .fd
-            .atomic_commit(
-                if event {
-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
-                } else {
-                    AtomicCommitFlags::NONBLOCK
-                },
-                req.build()?,
-            )
-            .map_err(|source| {
-                Error::Access(AccessError {
-                    errmsg: "Page flip commit failed",
-                    dev: self.fd.dev_path(),
-                    source,
-                })
-            });
+        let flags = if event {
+            AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
+        } else {
+            AtomicCommitFlags::NONBLOCK
+        };
+        let res = submit(req.build()?, flags);
 
         if res.is_ok() {
             for plane in planes.iter() {
@@ -922,6 +950,16 @@ impl AtomicDrmSurface {
         }
 
         res
+    }
+
+    fn submit_page_flip(&self, flags: AtomicCommitFlags, request: AtomicModeReq) -> Result<(), Error> {
+        self.fd.atomic_commit(flags, request).map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Page flip commit failed",
+                dev: self.fd.dev_path(),
+                source,
+            })
+        })
     }
 
     // this helper function disconnects the plane.
