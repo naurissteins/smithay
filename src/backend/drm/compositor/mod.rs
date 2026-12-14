@@ -183,6 +183,9 @@ use super::{
 
 mod elements;
 mod frame_result;
+mod submission;
+use submission::SubmissionState;
+pub use submission::{Fallback, PresentationMode, Submission, async_formats};
 
 use elements::*;
 pub use frame_result::*;
@@ -946,6 +949,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
 struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
     frame: CompositorFrameState<A, F>,
     user_data: U,
+    submission: Submission,
 }
 
 impl<A, F, U> std::fmt::Debug for PendingFrame<A, F, U>
@@ -960,6 +964,7 @@ where
         f.debug_struct("PendingFrame")
             .field("frame", &self.frame)
             .field("user_data", &self.user_data)
+            .field("submission", &self.submission)
             .finish()
     }
 }
@@ -1064,6 +1069,7 @@ where
     primary_plane_damage_bag: DamageBag<i32, BufferCoords>,
     supports_fencing: bool,
     reset_pending: bool,
+    submission: SubmissionState,
     signaled_fence: Option<Arc<OwnedFd>>,
 
     framebuffer_exporter: F,
@@ -1250,6 +1256,7 @@ where
                         primary_plane_damage_bag: DamageBag::new(4),
                         primary_is_opaque: is_opaque,
                         reset_pending: true,
+                        submission: SubmissionState::default(),
                         signaled_fence,
                         current_frame,
                         pending_frame: None,
@@ -1432,6 +1439,7 @@ where
             primary_plane_damage_bag: DamageBag::new(4),
             primary_is_opaque: is_opaque,
             reset_pending: true,
+            submission: SubmissionState::default(),
             signaled_fence,
             current_frame,
             pending_frame: None,
@@ -2443,6 +2451,14 @@ where
     /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
     #[profiling::function]
     pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
+        self.enqueue_frame(user_data)?;
+        if self.pending_frame.is_none() {
+            self.submit(PresentationMode::Synchronized)?;
+        }
+        Ok(())
+    }
+
+    fn enqueue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
         if !self.surface.is_active() {
             return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
         }
@@ -2469,9 +2485,6 @@ where
             prepared_frame,
             user_data,
         });
-        if self.pending_frame.is_none() {
-            self.submit()?;
-        }
         Ok(())
     }
 
@@ -2518,6 +2531,7 @@ where
         let res = self.handle_flip(&prepared_frame, flip);
 
         if res.is_ok() {
+            self.submission.invalidate();
             self.queued_frame = None;
             self.pending_frame = None;
             self.current_frame = prepared_frame.frame;
@@ -2536,46 +2550,39 @@ where
     /// the state of the crtc is modified elsewhere, you may call this function
     /// to reset it's internal state.
     pub fn reset_state(&mut self) -> Result<(), DrmError> {
+        self.submission.invalidate();
         self.surface.reset_state()?;
         self.reset_pending = true;
         Ok(())
     }
 
     #[profiling::function]
-    fn submit(&mut self) -> FrameResult<(), A, F> {
+    fn submit(&mut self, requested: PresentationMode) -> FrameResult<Submission, A, F> {
         let QueuedFrame {
             mut prepared_frame,
             user_data,
-        } = self.queued_frame.take().unwrap();
-
-        let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
-        let flip = if self.surface.commit_pending() {
-            prepared_frame
-                .frame
-                .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
-        } else {
-            prepared_frame
-                .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
-        };
-
-        let res = self.handle_flip(&prepared_frame, flip);
-
-        if res.is_ok() {
-            self.pending_frame = Some(PendingFrame {
-                frame: prepared_frame.frame,
-                user_data,
-            });
+        } = self.queued_frame.take().ok_or(FrameError::EmptyFrame)?;
+        let flip = self.submit_prepared(&mut prepared_frame, requested);
+        if flip.is_err() && requested == PresentationMode::Asynchronous {
+            self.recover_failed_async_submission();
         }
-
-        res
+        let submission = self.handle_flip(&prepared_frame, flip)?;
+        if let Some(reason) = submission.fallback {
+            debug!(parent: &self.span, ?reason, "submitted synchronized page flip after async request");
+        }
+        self.pending_frame = Some(PendingFrame {
+            frame: prepared_frame.frame,
+            user_data,
+            submission,
+        });
+        Ok(submission)
     }
 
-    fn handle_flip(
+    fn handle_flip<T>(
         &mut self,
         prepared_frame: &PreparedFrame<A, F>,
-        flip: Result<(), crate::backend::drm::error::Error>,
-    ) -> FrameResult<(), A, F> {
+        flip: Result<T, DrmError>,
+    ) -> FrameResult<T, A, F> {
         match flip {
             Ok(_) => {
                 if prepared_frame.kind == PreparedFrameKind::Full {
@@ -2620,15 +2627,26 @@ where
     /// Otherwise the underlying swapchain will run out of buffers eventually.
     #[profiling::function]
     pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
-        if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
-            std::mem::swap(&mut frame, &mut self.current_frame);
-            if self.queued_frame.is_some() {
-                self.submit()?;
-            }
-            Ok(Some(user_data))
-        } else {
-            Ok(None)
+        self.frame_submitted_with_mode()
+            .map(|frame| frame.map(|(data, _)| data))
+    }
+
+    /// Retires the pending frame on its DRM event and returns its accepted submission mode.
+    pub fn frame_submitted_with_mode(&mut self) -> FrameResult<Option<(U, Submission)>, A, F> {
+        let Some(PendingFrame {
+            mut frame,
+            user_data,
+            submission,
+        }) = self.pending_frame.take()
+        else {
+            return Ok(None);
+        };
+        std::mem::swap(&mut frame, &mut self.current_frame);
+        self.complete_submission(submission);
+        if self.queued_frame.is_some() {
+            self.submit(PresentationMode::Synchronized)?;
         }
+        Ok(Some((user_data, submission)))
     }
 
     /// Reset the underlying buffers
@@ -4090,6 +4108,7 @@ where
     /// Calling [`queue_frame`][Self::queue_frame] will re-enable.
     pub fn clear(&mut self) -> Result<(), DrmError> {
         self.surface.clear()?;
+        self.submission.invalidate();
 
         self.current_frame
             .planes
