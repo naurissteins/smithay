@@ -66,6 +66,9 @@ use crate::{
 mod sync_point;
 pub use sync_point::*;
 
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
 /// Test if DRM device supports `syncobj_eventfd`.
 // Similar to test used in Mutter
 pub fn supports_syncobj_eventfd(device: &DrmDeviceFd) -> bool {
@@ -98,6 +101,16 @@ pub struct DrmSyncobjCachedState {
     pub release_point: Option<DrmSyncPoint>,
 }
 
+impl Drop for DrmSyncobjCachedState {
+    fn drop(&mut self) {
+        if let Some(release_point) = self.release_point.take() {
+            if let Err(err) = release_point.signal() {
+                tracing::error!("Failed to signal discarded syncobj release point: {}", err);
+            }
+        }
+    }
+}
+
 impl Cacheable for DrmSyncobjCachedState {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         Self {
@@ -106,15 +119,15 @@ impl Cacheable for DrmSyncobjCachedState {
         }
     }
 
-    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+    fn merge_into(mut self, into: &mut Self, _dh: &DisplayHandle) {
         if self.acquire_point.is_some() && self.release_point.is_some() {
             if let Some(release_point) = &into.release_point {
                 if let Err(err) = release_point.signal() {
                     tracing::error!("Failed to signal syncobj release point: {}", err);
                 }
             }
-            into.acquire_point = self.acquire_point;
-            into.release_point = self.release_point;
+            into.acquire_point = self.acquire_point.take();
+            into.release_point = self.release_point.take();
         }
     }
 }
@@ -283,12 +296,12 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
 fn destruction_hook<D: DrmSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-        if let Some(release_point) = &cached.pending().release_point {
+        if let Some(release_point) = cached.pending().release_point.take() {
             if let Err(err) = release_point.signal() {
                 tracing::error!("Failed to signal syncobj release point: {}", err);
             }
         }
-        if let Some(release_point) = &cached.current().release_point {
+        if let Some(release_point) = cached.current().release_point.take() {
             if let Err(err) = release_point.signal() {
                 tracing::error!("Failed to signal syncobj release point: {}", err);
             }
