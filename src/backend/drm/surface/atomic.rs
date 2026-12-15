@@ -822,8 +822,9 @@ impl AtomicDrmSurface {
 
                 return Err(Error::TestFailed(self.crtc));
             } else {
-                if current.mode != pending.mode {
-                    if let Err(err) = self.fd.destroy_property_blob(current.blob.into()) {
+                let current_blob: u64 = current.blob.into();
+                if current.mode != pending.mode && current_blob != 0 {
+                    if let Err(err) = self.fd.destroy_property_blob(current_blob) {
                         warn!("Failed to destroy old mode property blob: {}", err);
                     }
                 }
