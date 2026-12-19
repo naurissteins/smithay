@@ -167,9 +167,9 @@ impl<E: Element> CropRenderElement<E> {
             // We also have to consider the buffer transform for this or otherwise
             // the scale would be wrong
             let element_src = element.src();
-            let transform = element.transform();
+            let transform = element.transform().invert();
             let physical_to_buffer_scale =
-                element_src.size / transform.invert().transform_size(element_geometry.size).to_f64();
+                element_src.size / transform.transform_size(element_geometry.size).to_f64();
 
             // Ok, for the src we need to know how much we cropped from the element geometry
             // and then bring that rectangle into buffer space. For this we have to first
