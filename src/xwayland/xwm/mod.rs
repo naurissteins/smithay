@@ -506,6 +506,15 @@ pub trait XwmHandler {
         let _ = (xwm, window);
     }
 
+    /// Advertise `_NET_WM_DESKTOP` when the compositor manages X11 desktop assignments.
+    /// Enable this only if the compositor keeps each window's desktop property up to date.
+    fn advertise_space_assignment() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Window requests to be moved to the specified space.
     fn space_assignment_request(&mut self, xwm: XwmId, window: X11Surface, assignment: SpaceAssignment) {
         let _ = (xwm, window, assignment);
@@ -913,7 +922,7 @@ impl X11Wm {
         conn.composite_redirect_subwindows(screen.root, Redirect::MANUAL)?;
 
         // Set some EWMH properties
-        let net_supported_base = [
+        let mut net_supported = vec![
             atoms._NET_WM_STATE,
             atoms._NET_WM_STATE_MAXIMIZED_HORZ,
             atoms._NET_WM_STATE_MAXIMIZED_VERT,
@@ -929,7 +938,6 @@ impl X11Wm {
             atoms._NET_WM_STATE_STICKY,
             atoms._NET_WM_STATE_DEMANDS_ATTENTION,
             atoms._NET_ACTIVE_WINDOW,
-            atoms._NET_WM_DESKTOP,
             atoms._NET_WM_MOVERESIZE,
             atoms._NET_CLIENT_LIST,
             atoms._NET_CLIENT_LIST_STACKING,
@@ -938,14 +946,12 @@ impl X11Wm {
             atoms._NET_WM_PING,
             atoms._GTK_FRAME_EXTENTS,
         ];
-        let net_supported = if sync_supported {
-            net_supported_base
-                .into_iter()
-                .chain([atoms._NET_WM_SYNC_REQUEST, atoms._NET_WM_SYNC_REQUEST_COUNTER])
-                .collect::<Vec<_>>()
-        } else {
-            net_supported_base.to_vec()
-        };
+        if D::advertise_space_assignment() {
+            net_supported.push(atoms._NET_WM_DESKTOP);
+        }
+        if sync_supported {
+            net_supported.extend([atoms._NET_WM_SYNC_REQUEST, atoms._NET_WM_SYNC_REQUEST_COUNTER]);
+        }
         conn.change_property32(
             PropMode::REPLACE,
             screen.root,
