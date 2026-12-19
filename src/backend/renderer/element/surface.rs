@@ -365,9 +365,10 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     }
 
     fn src(&self) -> Rectangle<f64, BufferCoords> {
+        // match the sampling transform from surface coordinates to buffer texels
         self.view.src.to_buffer(
             self.buffer_scale as f64,
-            self.buffer_transform,
+            self.buffer_transform.invert(),
             &self.buffer_size().to_f64(),
         )
     }
@@ -378,6 +379,11 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
 
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
         let dst_size = self.size(scale);
+        // reflections undo themselves, including those that swap the axes
+        let transform = match self.buffer_transform {
+            Transform::_90 | Transform::_270 => self.buffer_transform.invert(),
+            transform => transform,
+        };
         self.damage
             .damage_since(commit)
             .unwrap_or_else(|| DamageSet::from_slice(&[Rectangle::from_size(self.buffer_dimensions)]))
@@ -390,7 +396,7 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
                     // a rest
                     .to_logical(
                         self.buffer_scale as f64,
-                        self.buffer_transform,
+                        transform,
                         &self.buffer_dimensions.to_f64(),
                     )
                     // then crop by the surface view (viewporter for example could define a src rect)

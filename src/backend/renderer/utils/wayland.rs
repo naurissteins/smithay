@@ -202,7 +202,7 @@ impl RendererSurfaceState {
                     Damage::Buffer(rect) => rect,
                     Damage::Surface(rect) => surface_view.rect_to_local(rect).to_i32_up().to_buffer(
                         self.buffer_scale,
-                        self.buffer_transform,
+                        self.buffer_transform.invert(),
                         &surface_size,
                     ),
                 }
