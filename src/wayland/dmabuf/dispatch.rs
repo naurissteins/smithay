@@ -148,27 +148,36 @@ impl<D> Dispatch2<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, D> for
         &self,
         _state: &mut D,
         _client: &Client,
-        resource: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        _resource: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
         request: <zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1 as Resource>::Request,
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
         match request {
             zwp_linux_dmabuf_feedback_v1::Request::Destroy => {
-                self.known_default_feedbacks
-                    .lock()
-                    .unwrap()
-                    .retain(|feedback| feedback != resource);
-
-                if let Some(surface) = self.surface.as_ref().and_then(|s| s.upgrade().ok()) {
-                    compositor::with_states(&surface, |states| {
-                        if let Some(surface_state) = states.data_map.get::<SurfaceDmabufFeedbackState>() {
-                            surface_state.remove_instance(resource);
-                        }
-                    })
-                }
+                // Handled in the destroyed callback.
             }
             _ => unreachable!(),
+        }
+    }
+
+    fn destroyed(
+        &self,
+        _state: &mut D,
+        _client: ClientId,
+        resource: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+    ) {
+        self.known_default_feedbacks
+            .lock()
+            .unwrap()
+            .retain(|feedback| feedback != resource);
+
+        if let Some(surface) = self.surface.as_ref().and_then(|s| s.upgrade().ok()) {
+            compositor::with_states(&surface, |states| {
+                if let Some(surface_state) = states.data_map.get::<SurfaceDmabufFeedbackState>() {
+                    surface_state.remove_instance(resource);
+                }
+            })
         }
     }
 }
@@ -361,5 +370,46 @@ where
 
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use wayland_server::Display;
+
+    use super::*;
+
+    struct State;
+
+    crate::delegate_dispatch2!(State);
+
+    #[test]
+    fn disconnected_client_leaves_no_feedback() {
+        let mut display = Display::<State>::new().unwrap();
+        let mut dh = display.handle();
+        let (server, client_socket) = UnixStream::pair().unwrap();
+        let client = dh.insert_client(server, Arc::new(())).unwrap();
+
+        let known = Arc::new(Mutex::new(Vec::new()));
+        let feedback = client
+            .create_resource::<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, _, State>(
+                &dh,
+                4,
+                DmabufFeedbackData {
+                    known_default_feedbacks: known.clone(),
+                    surface: None,
+                },
+            )
+            .unwrap();
+        known.lock().unwrap().push(feedback.downgrade());
+
+        // The client exits without sending a destroy request.
+        drop(client_socket);
+        display.dispatch_clients(&mut State).unwrap();
+
+        assert!(!feedback.is_alive());
+        assert!(known.lock().unwrap().is_empty());
     }
 }
