@@ -153,11 +153,24 @@ impl PrivateSurfaceData {
         if let Some(BufferAssignment::NewBuffer(buffer)) = guard.pending().buffer.take() {
             buffer.release();
         };
+        let callbacks: Vec<_> = guard
+            .all()
+            .flat_map(|state| std::mem::take(&mut state.frame_callbacks))
+            .collect();
 
         let hooks = my_data.destruction_hooks.clone();
         // don't hold the mutex while the hooks are invoked
         drop(guard);
         drop(my_data);
+
+        // A client cannot destroy a `wl_callback`, so one that will never be done would otherwise
+        // stay until the client disconnects.
+        if let Some(handle) = surface.handle().upgrade() {
+            for callback in callbacks {
+                // Fails if the callback is already gone, for example with its client.
+                let _ = handle.destroy_object::<D>(&callback.id());
+            }
+        }
         for hook in hooks {
             (hook.cb)(state, surface)
         }
@@ -552,5 +565,90 @@ impl Default for SuggestedSurfaceState {
             scale: 1,
             transform: Transform::Normal,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Write, os::unix::net::UnixStream};
+
+    use wayland_server::{Client, Display, backend::ClientData, protocol::wl_callback::WlCallback};
+
+    use super::*;
+    use crate::wayland::{
+        GlobalData,
+        compositor::{CompositorClientState, CompositorState},
+    };
+
+    #[derive(Default)]
+    struct TestClientData(CompositorClientState);
+
+    impl ClientData for TestClientData {}
+
+    struct TestState(CompositorState);
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.0
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().0
+        }
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+
+    crate::delegate_dispatch2!(TestState);
+
+    /// A surface with a frame callback in its current, committed and pending state
+    fn surface_with_callbacks(client: &Client, dh: &DisplayHandle) -> (WlSurface, [WlCallback; 3]) {
+        let surface = SurfaceUserData::test_surface::<TestState>(client, dh);
+        let callbacks = ["current", "committed", "pending"].map(|place| {
+            let callback = client
+                .create_resource::<WlCallback, _, TestState>(dh, 1, GlobalData)
+                .unwrap();
+            let mut data = surface.data::<SurfaceUserData>().unwrap().inner.lock().unwrap();
+            let states = &mut data.public_data.cached_state;
+            states
+                .get::<SurfaceAttributes>()
+                .pending()
+                .frame_callbacks
+                .push(callback.clone());
+            match place {
+                "current" => states.commit(None, dh),
+                "committed" => states.commit(Some(Serial::from(1)), dh),
+                _ => {}
+            }
+            drop(data);
+            callback
+        });
+        (surface, callbacks)
+    }
+
+    #[test]
+    fn destroyed_surface_leaves_no_frame_callbacks() {
+        let mut display = Display::<TestState>::new().unwrap();
+        let mut dh = display.handle();
+        let mut state = TestState(CompositorState::new::<TestState>(&dh));
+        let (server, peer) = UnixStream::pair().unwrap();
+        let client = dh
+            .insert_client(server, Arc::new(TestClientData::default()))
+            .unwrap();
+
+        // The client stays connected and only destroys one of its surfaces.
+        let (surface, callbacks) = surface_with_callbacks(&client, &dh);
+        let (_other, others) = surface_with_callbacks(&client, &dh);
+        let destroy_request = [surface.id().protocol_id(), 8 << 16]
+            .map(u32::to_ne_bytes)
+            .concat();
+        (&peer).write_all(&destroy_request).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        assert!(!surface.is_alive());
+        assert!(callbacks.iter().all(|callback| !callback.is_alive()));
+        assert!(others.iter().all(|callback| callback.is_alive()));
+
+        // Callbacks and surfaces of a disconnecting client are destroyed together.
+        drop(peer);
+        display.dispatch_clients(&mut state).unwrap();
+        assert!(others.iter().all(|callback| !callback.is_alive()));
     }
 }
