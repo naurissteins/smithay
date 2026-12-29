@@ -150,8 +150,7 @@ use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use std::{
     cell::RefCell,
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::HashMap,
     ops::Deref,
     os::unix::{
         io::{AsFd, OwnedFd},
@@ -608,6 +607,42 @@ pub trait XwmHandler {
     fn disconnected(&mut self, _xwm: XwmId) {}
 }
 
+/// Requests of ours whose resulting events must not be handled like client activity.
+///
+/// An event carries the sequence number of the last request the server processed for us, even if something else
+/// caused it, e.g. another client disconnecting. The number alone does not identify our events, so the affected
+/// window is stored as well.
+#[derive(Debug, Default)]
+struct OwnRequests(Vec<(u16, X11Window)>);
+
+impl OwnRequests {
+    fn push(&mut self, sequence: u64, window: X11Window) {
+        self.0.push((sequence as u16, window));
+    }
+
+    /// Returns whether one of our requests caused `event`, and forgets requests older than it.
+    fn caused(&mut self, event: &Event) -> bool {
+        let Some(seqno) = event.wire_sequence_number() else {
+            return false;
+        };
+        // Sequence numbers wrap around, so there is no total order. A request is older than the event
+        // if "request - seqno" is negative, which is [MAX/2, MAX] for unsigned numbers.
+        self.0
+            .retain(|(request, _)| request.wrapping_sub(seqno) <= u16::MAX / 2);
+
+        let window = match event {
+            Event::CreateNotify(n) => n.window,
+            Event::MapNotify(n) => n.window,
+            Event::UnmapNotify(n) => n.window,
+            // An error always belongs to the request with its sequence number.
+            Event::Error(_) => return self.0.iter().any(|(request, _)| *request == seqno),
+            // None of our remembered requests destroys a window or needs its other events hidden.
+            _ => return false,
+        };
+        self.0.contains(&(seqno, window))
+    }
+}
+
 /// The runtime state of an reparenting XWayland window manager.
 #[derive(Debug)]
 pub struct X11Wm {
@@ -622,7 +657,7 @@ pub struct X11Wm {
     randr_primary: u32,
 
     pub(crate) unpaired_surfaces: HashMap<u64, X11Window>,
-    sequences_to_ignore: BinaryHeap<Reverse<u16>>,
+    own_requests: OwnRequests,
     colormaps: RefCell<HashMap<Visualid, Colormap>>,
 
     // selections
@@ -1058,7 +1093,7 @@ impl X11Wm {
             primary,
             dnd,
             unpaired_surfaces: Default::default(),
-            sequences_to_ignore: Default::default(),
+            own_requests: Default::default(),
             colormaps: Default::default(),
             windows: Vec::new(),
             client_list: Vec::new(),
@@ -1555,22 +1590,7 @@ where
     let _guard = xwm.span.enter();
     let conn = xwm.conn.clone();
 
-    let mut should_ignore = false;
-    if let Some(seqno) = event.wire_sequence_number() {
-        // Check sequences_to_ignore and remove entries with old (=smaller) numbers.
-        while let Some(&Reverse(to_ignore)) = xwm.sequences_to_ignore.peek() {
-            // Sequence numbers can wrap around, so we cannot simply check for
-            // "to_ignore <= seqno". This is equivalent to "to_ignore - seqno <= 0", which is what we
-            // check instead. Since sequence numbers are unsigned, we need a trick: We decide
-            // that values from [MAX/2, MAX] count as "<= 0" and the rest doesn't.
-            if to_ignore.wrapping_sub(seqno) <= u16::MAX / 2 {
-                // If the two sequence numbers are equal, this event should be ignored.
-                should_ignore = to_ignore == seqno;
-                break;
-            }
-            xwm.sequences_to_ignore.pop();
-        }
-    }
+    let should_ignore = xwm.own_requests.caused(&event);
 
     trace!(
         event = ?event,
@@ -1684,14 +1704,11 @@ where
                         let cookie2 = conn.reparent_window(win, frame_win, 0, 0)?;
                         conn.map_window(win)?;
 
-                        // Ignore all events caused by reparent_window(). All those events have the sequence number
-                        // of the reparent_window() request, thus remember its sequence number. The
-                        // grab_server()/ungrab_server() is done so that the server does not handle other clients
-                        // in-between, which could cause other events to get the same sequence number.
-                        xwm.sequences_to_ignore
-                            .push(Reverse(cookie1.sequence_number() as u16));
-                        xwm.sequences_to_ignore
-                            .push(Reverse(cookie2.sequence_number() as u16));
+                        // Ignore the events caused by creating the frame and by reparent_window(). The server
+                        // may still close other clients during our grab, and gives those events the same
+                        // sequence number.
+                        xwm.own_requests.push(cookie1.sequence_number(), frame_win);
+                        xwm.own_requests.push(cookie2.sequence_number(), win);
                     }
 
                     surface.state.lock().unwrap().mapped_onto = Some(frame_win);
@@ -1928,8 +1945,7 @@ where
                         // It is possible that synthetic UnmapNotify will reach us when the window is mapped (eg. quick show-hide sequence),
                         // honor the request and unmap before reparenting, to make sure it does not remap after reparent
                         let cookie = conn.unmap_window(n.window)?;
-                        xwm.sequences_to_ignore
-                            .push(Reverse(cookie.sequence_number() as u16));
+                        xwm.own_requests.push(cookie.sequence_number(), n.window);
 
                         conn.reparent_window(
                             n.window,
@@ -1969,6 +1985,10 @@ where
             if let Some(pos) = xwm.windows.iter().position(|x| x.window_id() == n.window) {
                 let surface = xwm.windows.remove(pos);
                 surface.handle_destroyed();
+                // A window destroyed while we were framing it was never unmapped, so its frame is still there.
+                if let Some(frame) = surface.state.lock().unwrap().mapped_onto.take() {
+                    let _ = conn.destroy_window(frame);
+                }
                 drop(_guard);
                 state.destroyed_window(xwm_id, surface);
             }
@@ -2961,4 +2981,60 @@ fn atom_from_mime(
             .reply_unchecked()?
             .map(|reply| reply.atom),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x11rb::protocol::xproto::{CreateNotifyEvent, DestroyNotifyEvent, UnmapNotifyEvent};
+
+    fn unmap(sequence: u16, window: X11Window) -> Event {
+        Event::UnmapNotify(UnmapNotifyEvent {
+            sequence,
+            window,
+            ..Default::default()
+        })
+    }
+
+    fn destroy(sequence: u16, window: X11Window) -> Event {
+        Event::DestroyNotify(DestroyNotifyEvent {
+            sequence,
+            window,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn own_request_hides_only_its_window() {
+        let mut own = OwnRequests::default();
+        own.push(10, 1);
+
+        assert!(own.caused(&unmap(10, 1)));
+        // another client disconnected right after our request
+        assert!(!own.caused(&unmap(10, 2)));
+        assert!(!own.caused(&destroy(10, 2)));
+        // the window we just unmapped is gone as well
+        assert!(!own.caused(&destroy(10, 1)));
+        assert!(!own.caused(&unmap(11, 1)));
+        assert!(own.0.is_empty());
+    }
+
+    #[test]
+    fn own_requests_survive_sequence_wraparound() {
+        let mut own = OwnRequests::default();
+        own.push(65535, 1);
+        own.push(65536 + 2, 2);
+
+        let created = |sequence, window| {
+            Event::CreateNotify(CreateNotifyEvent {
+                sequence,
+                window,
+                ..Default::default()
+            })
+        };
+        assert!(own.caused(&created(65535, 1)));
+        assert!(!own.caused(&created(1, 3)));
+        assert!(own.caused(&created(2, 2)));
+        assert_eq!(own.0, [(2, 2)]);
+    }
 }
