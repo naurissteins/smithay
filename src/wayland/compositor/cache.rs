@@ -90,6 +90,13 @@ impl<T> CachedState<T> {
     pub fn pending(&mut self) -> &mut T {
         &mut self.pending
     }
+
+    /// Access every state for `T`: pending, committed but not yet applied, and current
+    pub(super) fn all(&mut self) -> impl Iterator<Item = &mut T> {
+        std::iter::once(&mut self.pending)
+            .chain(self.cache.iter_mut().map(|(_, state)| state))
+            .chain(std::iter::once(&mut self.current))
+    }
 }
 
 trait Cache: Downcast {

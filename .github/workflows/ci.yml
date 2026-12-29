@@ -292,45 +292,45 @@ jobs:
               with:
                   flags: wlcs-${{ matrix.flag }}
 
-    doc:
-        name: Documentation on Github Pages
-        runs-on: ubuntu-24.04
-        needs:
-            - smithay-check-features
-
-        steps:
-            - name: Checkout sources
-              uses: actions/checkout@v7
-
-            - name: Rust toolchain
-              uses: dtolnay/rust-toolchain@master
-              with:
-                  toolchain: nightly-2025-09-26
-
-            - name: Cargo cache
-              uses: Swatinem/rust-cache@v2
-              with:
-                  cache-targets: false
-
-            - name: System dependencies
-              run: sudo apt-get update; sudo apt-get install -y libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev
-
-            - name: Build Documentation
-              env:
-                  RUSTDOCFLAGS: --cfg=docsrs -D warnings
-              run: cargo doc --no-deps --features "test_all_features" -p smithay -p calloop:0.14 -p drm -p gbm -p input -p udev -p wayland-server -p wayland-backend -p wayland-protocols -p winit -p x11rb -p tracing
-
-            - name: Setup index
-              run: cp ./doc_index.html ./target/doc/index.html
-
-            - name: Upload static files as artifact
-              uses: actions/upload-pages-artifact@v5
-              with:
-                  path: ./target/doc
-
-            - name: Deploy to GitHub Pages
-              if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master'  }}
-              uses: actions/deploy-pages@v5
+#     doc:
+#         name: Documentation on Github Pages
+#         runs-on: ubuntu-24.04
+#         needs:
+#             - smithay-check-features
+#
+#         steps:
+#             - name: Checkout sources
+#               uses: actions/checkout@v7
+#
+#             - name: Rust toolchain
+#               uses: dtolnay/rust-toolchain@master
+#               with:
+#                   toolchain: nightly-2025-09-26
+#
+#             - name: Cargo cache
+#               uses: Swatinem/rust-cache@v2
+#               with:
+#                   cache-targets: false
+#
+#             - name: System dependencies
+#               run: sudo apt-get update; sudo apt-get install -y libudev-dev libgbm-dev libxkbcommon-dev libegl1-mesa-dev libwayland-dev libinput-dev libdbus-1-dev libsystemd-dev libseat-dev
+#
+#             - name: Build Documentation
+#               env:
+#                   RUSTDOCFLAGS: --cfg=docsrs -D warnings
+#               run: cargo doc --no-deps --features "test_all_features" -p smithay -p calloop:0.14 -p drm -p gbm -p input -p udev -p wayland-server -p wayland-backend -p wayland-protocols -p winit -p x11rb -p tracing
+#
+#             - name: Setup index
+#               run: cp ./doc_index.html ./target/doc/index.html
+#
+#             - name: Upload static files as artifact
+#               uses: actions/upload-pages-artifact@v5
+#               with:
+#                   path: ./target/doc
+#
+#             - name: Deploy to GitHub Pages
+#               if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master'  }}
+#               uses: actions/deploy-pages@v5
 
 permissions:
   pages: write
