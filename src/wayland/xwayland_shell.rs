@@ -361,18 +361,102 @@ fn serial_commit_hook<D: XWaylandShellHandler + XwmHandler + SeatHandler + 'stat
                         )
                     }
                 } else {
-                    // this is necessary for the atom-handler to look up the matching surface
-                    XWaylandShellHandler::xwayland_shell_state(state)
-                        .by_serial
-                        .insert(serial, surface.clone());
-
-                    compositor::add_destruction_hook::<D, _>(surface, move |state, _| {
-                        XWaylandShellHandler::xwayland_shell_state(state)
-                            .by_serial
-                            .remove(&serial);
-                    });
+                    register_surface(state, serial, surface);
                 }
             }
         }
+    }
+}
+
+/// Lets the atom-handler look up the surface by its serial until the surface is destroyed.
+fn register_surface<D: XWaylandShellHandler + 'static>(state: &mut D, serial: u64, surface: &WlSurface) {
+    let by_serial = &mut state.xwayland_shell_state().by_serial;
+    // The serial stays set after the first commit, so every later commit gets here again.
+    if by_serial.get(&serial) == Some(surface) {
+        return;
+    }
+    by_serial.insert(serial, surface.clone());
+
+    compositor::add_destruction_hook::<D, _>(surface, move |state, _| {
+        state.xwayland_shell_state().by_serial.remove(&serial);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io::Write, os::unix::net::UnixStream, sync::Arc};
+
+    use wayland_server::{Display, backend::ClientData};
+
+    use super::*;
+    use crate::wayland::compositor::{
+        CompositorClientState, CompositorHandler, CompositorState, SurfaceUserData,
+    };
+
+    #[derive(Default)]
+    struct TestClientData(CompositorClientState);
+
+    impl ClientData for TestClientData {}
+
+    struct TestState {
+        compositor: CompositorState,
+        shell: XWaylandShellState,
+        shell_uses: usize,
+    }
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().0
+        }
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+
+    impl XWaylandShellHandler for TestState {
+        fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+            self.shell_uses += 1;
+            &mut self.shell
+        }
+    }
+
+    crate::delegate_dispatch2!(TestState);
+
+    #[test]
+    fn repeated_commits_add_one_cleanup() {
+        let mut display = Display::<TestState>::new().unwrap();
+        let mut dh = display.handle();
+        let compositor = CompositorState::new::<TestState>(&dh);
+        let mut state = TestState {
+            shell: XWaylandShellState {
+                // The real global needs an X11 window manager. The test uses none.
+                global: compositor.compositor_global(),
+                by_serial: HashMap::new(),
+            },
+            compositor,
+            shell_uses: 0,
+        };
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let client = dh
+            .insert_client(server, Arc::new(TestClientData::default()))
+            .unwrap();
+        let surface = SurfaceUserData::test_surface::<TestState>(&client, &dh);
+
+        for _ in 0..3 {
+            register_surface(&mut state, 7, &surface);
+        }
+        assert_eq!(state.shell.surface_for_serial(7).as_ref(), Some(&surface));
+
+        // Destroying the surface runs one cleanup, and each cleanup uses the shell state once.
+        state.shell_uses = 0;
+        let destroy_request = [surface.id().protocol_id(), 8 << 16]
+            .map(u32::to_ne_bytes)
+            .concat();
+        peer.write_all(&destroy_request).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        assert!(!surface.is_alive());
+        assert_eq!(state.shell_uses, 1);
+        assert!(state.shell.surface_for_serial(7).is_none());
     }
 }
